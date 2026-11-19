@@ -71,6 +71,14 @@ public class AgentController {
             return Map.of("code", 400, "message", "missing instanceId");
         }
         int affected = appRepo.heartbeat(instanceId);
+        String agentVersion = body.get("agentVersion");
+        if (affected > 0 && agentVersion != null && !agentVersion.isBlank()) {
+            try {
+                appRepo.update(null, new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<ApmApplication>()
+                        .set(ApmApplication::getAgentVersion, agentVersion)
+                        .eq(ApmApplication::getInstanceId, instanceId));
+            } catch (Exception ignored) {}
+        }
         String hostName = body.get("hostName");
         if (hostName != null && !hostName.isBlank()) {
             try {

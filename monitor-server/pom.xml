@@ -11,7 +11,7 @@
     </parent>
     <groupId>com.monitor</groupId>
     <artifactId>monitor-server</artifactId>
-    <version>0.0.13</version>
+    <version>0.0.14</version>
     <name>Monitor Server</name>
     <description>APM 监控中心 - 接收 Agent 上报，提供看板</description>
     <properties>
@@ -71,6 +71,22 @@
         </dependency>
     </dependencies>
     <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>true</filtering>
+                <includes>
+                    <include>lightpulse-version.properties</include>
+                </includes>
+            </resource>
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>false</filtering>
+                <excludes>
+                    <exclude>lightpulse-version.properties</exclude>
+                </excludes>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <groupId>org.springframework.boot</groupId>

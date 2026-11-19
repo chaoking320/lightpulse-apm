@@ -16,6 +16,26 @@ public class Registration {
     private static String instanceId;
     private static String hostName;
     private static String ipAddress;
+    private static final String AGENT_VERSION = resolveAgentVersion();
+
+    private static String resolveAgentVersion() {
+        try (var is = Registration.class.getClassLoader().getResourceAsStream("lightpulse-version.properties")) {
+            if (is != null) {
+                var props = new java.util.Properties();
+                props.load(is);
+                String v = props.getProperty("lightpulse.version");
+                if (v != null && !v.isBlank() && !v.contains("${")) {
+                    return v.trim();
+                }
+            }
+        } catch (Throwable ignored) {}
+        String pkgVer = Registration.class.getPackage().getImplementationVersion();
+        return (pkgVer != null && !pkgVer.isBlank()) ? pkgVer : "0.0.14";
+    }
+
+    public static String getAgentVersion() {
+        return AGENT_VERSION;
+    }
 
     public static void register(AgentConfig config) throws Exception {
         // 收集机器信息
@@ -45,7 +65,7 @@ public class Registration {
         json.append(",");
         appendStr(json, "javaVersion", version);
         json.append(",");
-        appendStr(json, "agentVersion", "1.0.0");
+        appendStr(json, "agentVersion", AGENT_VERSION);
         json.append("}");
 
         String baseUrl = config.getServerUrl();
@@ -83,7 +103,7 @@ public class Registration {
         json.append(",");
         appendStr(json, "javaVersion", System.getProperty("java.version", ""));
         json.append(",");
-        appendStr(json, "agentVersion", "1.0.0");
+        appendStr(json, "agentVersion", AGENT_VERSION);
         json.append("}");
         return json.toString();
     }

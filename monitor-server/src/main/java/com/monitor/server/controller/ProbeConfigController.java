@@ -755,16 +755,17 @@ public class ProbeConfigController {
             } catch (Exception ignored) {}
         }
 
-        // 4. 终极在线保底：从已注册在线的应用列表（applicationRepo）兜底合成主机卡片，
-        // 彻底杜绝“Agent 刚刚上线正在上报，但因为时序库写入延迟导致看板空白”的问题！
+        // 4. 终极在线保底与 Agent 版本号填充
         try {
-            List<ApmApplication> onlineApps = applicationRepo.selectList(
-                    new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<ApmApplication>()
-                            .eq(ApmApplication::getStatus, "online"));
-            if (onlineApps != null) {
-                for (ApmApplication app : onlineApps) {
+            List<ApmApplication> allApps = applicationRepo.selectList(null);
+            if (allApps != null) {
+                Map<String, String> versionMap = new HashMap<>();
+                for (ApmApplication app : allApps) {
                     String key = app.getAppName() + "::" + app.getHostName();
-                    if (!hostMap.containsKey(key)) {
+                    if (app.getAgentVersion() != null && !app.getAgentVersion().isBlank()) {
+                        versionMap.put(key, app.getAgentVersion());
+                    }
+                    if ("online".equalsIgnoreCase(app.getStatus()) && !hostMap.containsKey(key)) {
                         ApmSystemMetric synthetic = new ApmSystemMetric();
                         synthetic.setAppName(app.getAppName());
                         synthetic.setHostName(app.getHostName());
@@ -774,7 +775,13 @@ public class ProbeConfigController {
                         synthetic.setMemoryUsedPercent(0.0);
                         synthetic.setCreatedAt(app.getLastHeartbeat() != null ? app.getLastHeartbeat() : LocalDateTime.now());
                         synthetic.setDiskDetails("[]");
+                        synthetic.setAgentVersion(app.getAgentVersion());
                         hostMap.put(key, synthetic);
+                    }
+                }
+                for (Map.Entry<String, ApmSystemMetric> e : hostMap.entrySet()) {
+                    if (e.getValue().getAgentVersion() == null && versionMap.containsKey(e.getKey())) {
+                        e.getValue().setAgentVersion(versionMap.get(e.getKey()));
                     }
                 }
             }

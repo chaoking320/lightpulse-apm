@@ -98,7 +98,7 @@ public class VictoriaMetricsService {
                     sendToVictoriaMetrics(lineProtocol.toString());
                 }
             } catch (Exception e) {
-                // 静默忽略
+                // 静默忽略，未配置或未启动 VM 时无需干扰日志
             }
         });
     }

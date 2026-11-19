@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v0.0.11-blue.svg?style=flat-square" alt="Version 0.0.11"/>
+  <img src="https://img.shields.io/badge/Release-v0.0.14-blue.svg?style=flat-square" alt="Version 0.0.14"/>
   <img src="https://img.shields.io/badge/Java-17+-orange.svg?style=flat-square" alt="Java 17+"/>
   <img src="https://img.shields.io/badge/Spring%20Boot-2.x%20%7C%203.x-brightgreen.svg?style=flat-square" alt="Spring Boot"/>
   <img src="https://img.shields.io/badge/Maven-Central-blue.svg?style=flat-square" alt="Maven Central"/>

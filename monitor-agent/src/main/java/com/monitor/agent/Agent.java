@@ -96,6 +96,7 @@ public class Agent {
     private static void installTransformer() {
         monitorTransformer = new MonitorTransformer(config);
         transformer = monitorTransformer.install(instrumentation);
+        com.monitor.agent.interceptor.HttpTraceInterceptor.install(instrumentation);
     }
 
     /**

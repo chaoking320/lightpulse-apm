@@ -146,7 +146,8 @@ public class AuthController {
                     "data", Map.of(
                             "authenticated", true,
                             "username", username,
-                            "role", role != null ? role : AuthService.ROLE_ADMIN
+                            "role", role != null ? role : AuthService.ROLE_ADMIN,
+                            "version", com.monitor.server.util.AppVersionHolder.getVersion()
                     )
             );
         } else {
@@ -154,7 +155,8 @@ public class AuthController {
                     "code", 401,
                     "data", Map.of(
                             "authenticated", false,
-                            "demoViewerEnabled", demoViewerEnabled
+                            "demoViewerEnabled", demoViewerEnabled,
+                            "version", com.monitor.server.util.AppVersionHolder.getVersion()
                     ),
                     "message", "未登录或登录已过期"
             );
