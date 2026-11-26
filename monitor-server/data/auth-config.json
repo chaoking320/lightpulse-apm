@@ -2,5 +2,11 @@
   "enabled" : true,
   "adminUsername" : "admin",
   "adminPasswordHash" : "admin123",
-  "agentSecretToken" : ""
+  "viewerEnabled" : true,
+  "viewerUsername" : "viewer",
+  "viewerPasswordHash" : "viewer123",
+  "agentSecretToken" : "",
+  "strictAgentAuth" : false,
+  "tokenSigningSecret" : "DZzTA-GsB8S3dM4pJcLEPnz_AaUjHpIYOErG9g9dyI0",
+  "tokenInvalidBeforeMs" : 0
 }

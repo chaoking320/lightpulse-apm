@@ -3,18 +3,25 @@ package com.monitor.server.service;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.monitor.server.config.AuthConfig;
+import com.monitor.server.entity.ApmAgentConfig;
 import com.monitor.server.entity.ApmUser;
+import com.monitor.server.repository.ApmAgentConfigRepo;
 import com.monitor.server.repository.ApmUserRepo;
 import jakarta.annotation.PostConstruct;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.time.LocalDateTime;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -38,8 +45,17 @@ public class AuthService {
     private final ApmUserRepo userRepo;
     private final PasswordService passwordService;
 
+    @Autowired(required = false)
+    private ApmAgentConfigRepo agentConfigRepo;
+
     @Getter
     private AuthConfig authConfig = new AuthConfig();
+
+    /** 持久化签名密钥内存缓存 */
+    private volatile String cachedSigningSecret;
+
+    /** 主动注销/踢出黑名单: Token -> 过期时间戳 */
+    private final Map<String, Long> revokedTokens = new ConcurrentHashMap<>();
 
     /** 内存活跃 Token 字典: Token -> 过期时间戳（毫秒） */
     private final Map<String, Long> activeTokens = new ConcurrentHashMap<>();
@@ -52,10 +68,14 @@ public class AuthService {
 
     /** 默认 Token 有效期：7 天 */
     private static final long TOKEN_TTL_MS = 7L * 24 * 3600 * 1000;
+    private static final String TOKEN_PREFIX = "lp1.";
+    private static final String DB_SECRET_KEY = "auth_token_signing_secret";
+    private static final String DB_INVALID_BEFORE_KEY = "auth_token_invalid_before_ms";
 
     @PostConstruct
     public void init() {
         loadConfig();
+        ensureSigningSecret();
         autoMigrateUsersToDb();
     }
 
@@ -152,11 +172,7 @@ public class AuthService {
      */
     public String login(String username, String password) {
         if (!authConfig.isEnabled()) {
-            String token = generateToken();
-            activeTokens.put(token, System.currentTimeMillis() + TOKEN_TTL_MS);
-            tokenRoles.put(token, ROLE_ADMIN);
-            tokenUsers.put(token, "admin");
-            return token;
+            return issueSessionToken("admin", ROLE_ADMIN, TOKEN_TTL_MS);
         }
 
         if (username == null || password == null) {
@@ -174,11 +190,9 @@ public class AuthService {
                     return null;
                 }
                 if (matchPassword(password, user.getPasswordHash())) {
-                    String token = generateToken();
-                    activeTokens.put(token, System.currentTimeMillis() + TOKEN_TTL_MS);
-                    tokenRoles.put(token, user.getRole() != null ? user.getRole().toUpperCase() : ROLE_VIEWER);
-                    tokenUsers.put(token, user.getUsername());
-                    
+                    String role = user.getRole() != null ? user.getRole().toUpperCase() : ROLE_VIEWER;
+                    String token = issueSessionToken(user.getUsername(), role, TOKEN_TTL_MS);
+
                     // 自动升级旧密码格式
                     if (passwordService.needsRehash(user.getPasswordHash())) {
                         try {
@@ -190,7 +204,7 @@ public class AuthService {
                             log.warn("[Security] 用户 [{}] 密码自动升级失败: {}", trimmedUser, e.getMessage());
                         }
                     }
-                    
+
                     log.info("[Auth] 用户 [{}] 登录成功，分配角色: {}", trimmedUser, user.getRole());
                     return token;
                 }
@@ -203,10 +217,7 @@ public class AuthService {
         if (authConfig.getAdminUsername() != null && authConfig.getAdminUsername().trim().equalsIgnoreCase(trimmedUser)) {
             String storedHash = authConfig.getAdminPasswordHash();
             if (matchPassword(password, storedHash)) {
-                String token = generateToken();
-                activeTokens.put(token, System.currentTimeMillis() + TOKEN_TTL_MS);
-                tokenRoles.put(token, ROLE_ADMIN);
-                tokenUsers.put(token, trimmedUser);
+                String token = issueSessionToken(trimmedUser, ROLE_ADMIN, TOKEN_TTL_MS);
                 log.info("[Auth] 管理员 [{}] 登录成功，分配 ADMIN 权限", trimmedUser);
                 return token;
             }
@@ -217,10 +228,7 @@ public class AuthService {
                 && authConfig.getViewerUsername().trim().equalsIgnoreCase(trimmedUser)) {
             String storedHash = authConfig.getViewerPasswordHash();
             if (matchPassword(password, storedHash)) {
-                String token = generateToken();
-                activeTokens.put(token, System.currentTimeMillis() + TOKEN_TTL_MS);
-                tokenRoles.put(token, ROLE_VIEWER);
-                tokenUsers.put(token, trimmedUser);
+                String token = issueSessionToken(trimmedUser, ROLE_VIEWER, TOKEN_TTL_MS);
                 log.info("[Auth] 只读观察员 [{}] 登录成功，分配 VIEWER 只读权限", trimmedUser);
                 return token;
             }
@@ -243,11 +251,8 @@ public class AuthService {
             }
             return false;
         });
-        String token = generateToken();
-        activeTokens.put(token, now + 24L * 3600 * 1000);
-        tokenRoles.put(token, ROLE_VIEWER);
         String viewerName = authConfig.getViewerUsername() != null ? authConfig.getViewerUsername() : "viewer";
-        tokenUsers.put(token, viewerName);
+        String token = issueSessionToken(viewerName, ROLE_VIEWER, 24L * 3600 * 1000);
         log.info("[Auth] 已签发公网只读演示访客 (VIEWER) 令牌");
         return token;
     }
@@ -263,12 +268,20 @@ public class AuthService {
             return ROLE_ADMIN;
         }
         if (token == null) return null;
-        return tokenRoles.getOrDefault(token.trim(), ROLE_ADMIN);
+        String trimmed = token.trim();
+        String cached = tokenRoles.get(trimmed);
+        if (cached != null) return cached;
+        TokenClaims claims = parseSignedToken(trimmed);
+        return claims != null ? claims.role : ROLE_ADMIN;
     }
 
     public String getUsername(String token) {
         if (token == null) return "admin";
-        return tokenUsers.getOrDefault(token.trim(), "admin");
+        String trimmed = token.trim();
+        String cached = tokenUsers.get(trimmed);
+        if (cached != null) return cached;
+        TokenClaims claims = parseSignedToken(trimmed);
+        return claims != null ? claims.username : "admin";
     }
 
     public boolean validateToken(String token) {
@@ -278,25 +291,54 @@ public class AuthService {
         if (token == null || token.trim().isEmpty()) {
             return false;
         }
-        Long expireTime = activeTokens.get(token.trim());
+        String trimmed = token.trim();
+        long now = System.currentTimeMillis();
+
+        Long revokedExpire = revokedTokens.get(trimmed);
+        if (revokedExpire != null) {
+            if (now > revokedExpire) revokedTokens.remove(trimmed);
+            return false;
+        }
+
+        // 1. 优先校验无状态 HMAC-SHA256 签名 Token（发版重启/多节点天然保持登录态）
+        if (trimmed.startsWith(TOKEN_PREFIX)) {
+            TokenClaims claims = parseSignedToken(trimmed);
+            if (claims == null || now > claims.expireAtMs) {
+                return false;
+            }
+            if (claims.issuedAtMs < resolveTokenInvalidBeforeMs()) {
+                return false;
+            }
+            return true;
+        }
+
+        // 2. 兼容旧内存随机 Token
+        Long expireTime = activeTokens.get(trimmed);
         if (expireTime == null) {
             return false;
         }
-        if (System.currentTimeMillis() > expireTime) {
-            activeTokens.remove(token.trim());
-            tokenRoles.remove(token.trim());
-            tokenUsers.remove(token.trim());
+        if (now > expireTime) {
+            activeTokens.remove(trimmed);
+            tokenRoles.remove(trimmed);
+            tokenUsers.remove(trimmed);
             return false;
         }
-        activeTokens.put(token.trim(), System.currentTimeMillis() + TOKEN_TTL_MS);
+        activeTokens.put(trimmed, now + TOKEN_TTL_MS);
         return true;
     }
 
     public void logout(String token) {
-        if (token != null) {
-            activeTokens.remove(token.trim());
-            tokenRoles.remove(token.trim());
-            tokenUsers.remove(token.trim());
+        if (token != null && !token.trim().isEmpty()) {
+            String trimmed = token.trim();
+            activeTokens.remove(trimmed);
+            tokenRoles.remove(trimmed);
+            tokenUsers.remove(trimmed);
+            if (trimmed.startsWith(TOKEN_PREFIX)) {
+                TokenClaims claims = parseSignedToken(trimmed);
+                long exp = claims != null ? claims.expireAtMs : (System.currentTimeMillis() + TOKEN_TTL_MS);
+                revokedTokens.put(trimmed, exp);
+                revokedTokens.entrySet().removeIf(e -> System.currentTimeMillis() > e.getValue());
+            }
         }
     }
 
@@ -335,6 +377,10 @@ public class AuthService {
         activeTokens.clear();
         tokenRoles.clear();
         tokenUsers.clear();
+        long invalidBefore = System.currentTimeMillis();
+        authConfig.setTokenInvalidBeforeMs(invalidBefore);
+        saveConfig();
+        saveSettingToDb(DB_INVALID_BEFORE_KEY, String.valueOf(invalidBefore));
         log.info("[Auth] 用户 [{}] 密码已修改（使用 PBKDF2 加密），所有在线会话已失效", trimmedUser);
         return true;
     }
@@ -465,6 +511,155 @@ public class AuthService {
 
     public String generateToken() {
         return UUID.randomUUID().toString().replace("-", "");
+    }
+
+    /**
+     * 签发持久化无状态签名 Token（lp1.<payload>.<hmacSha256>），重启/发版后无需重新登录
+     */
+    private String issueSessionToken(String username, String role, long ttlMs) {
+        long now = System.currentTimeMillis();
+        long exp = now + ttlMs;
+        String safeUser = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString((username != null ? username : "admin").getBytes(StandardCharsets.UTF_8));
+        String safeRole = (role != null && !role.isBlank()) ? role.trim().toUpperCase() : ROLE_VIEWER;
+        String payload = safeUser + "." + safeRole + "." + now + "." + exp;
+        String sig = hmacSha256Base64(payload, ensureSigningSecret());
+        String token = TOKEN_PREFIX + payload + "." + sig;
+
+        activeTokens.put(token, exp);
+        tokenRoles.put(token, safeRole);
+        tokenUsers.put(token, username != null ? username : "admin");
+        return token;
+    }
+
+    private TokenClaims parseSignedToken(String token) {
+        if (token == null || !token.startsWith(TOKEN_PREFIX)) return null;
+        try {
+            String body = token.substring(TOKEN_PREFIX.length());
+            int lastDot = body.lastIndexOf('.');
+            if (lastDot <= 0) return null;
+            String payload = body.substring(0, lastDot);
+            String sig = body.substring(lastDot + 1);
+
+            String expectedSig = hmacSha256Base64(payload, ensureSigningSecret());
+            if (!MessageDigest.isEqual(
+                    sig.getBytes(StandardCharsets.UTF_8),
+                    expectedSig.getBytes(StandardCharsets.UTF_8))) {
+                return null;
+            }
+
+            String[] parts = payload.split("\\.");
+            if (parts.length != 4) return null;
+            String username = new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8);
+            String role = parts[1];
+            long issuedAtMs = Long.parseLong(parts[2]);
+            long expireAtMs = Long.parseLong(parts[3]);
+            return new TokenClaims(username, role, issuedAtMs, expireAtMs);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private synchronized String ensureSigningSecret() {
+        if (cachedSigningSecret != null && !cachedSigningSecret.isBlank()) {
+            return cachedSigningSecret;
+        }
+        // 1. 优先从数据库读取（Docker 重建容器不丢密钥）
+        String fromDb = readSettingFromDb(DB_SECRET_KEY);
+        if (fromDb != null && !fromDb.isBlank()) {
+            cachedSigningSecret = fromDb.trim();
+            if (!cachedSigningSecret.equals(authConfig.getTokenSigningSecret())) {
+                authConfig.setTokenSigningSecret(cachedSigningSecret);
+            }
+            return cachedSigningSecret;
+        }
+        // 2. 其次从本地 auth-config.json 读取
+        if (authConfig.getTokenSigningSecret() != null && !authConfig.getTokenSigningSecret().isBlank()) {
+            cachedSigningSecret = authConfig.getTokenSigningSecret().trim();
+            saveSettingToDb(DB_SECRET_KEY, cachedSigningSecret);
+            return cachedSigningSecret;
+        }
+        // 3. 首次启动：生成 256-bit 随机密钥并双写持久化
+        byte[] rnd = new byte[32];
+        new SecureRandom().nextBytes(rnd);
+        String generated = Base64.getUrlEncoder().withoutPadding().encodeToString(rnd);
+        cachedSigningSecret = generated;
+        authConfig.setTokenSigningSecret(generated);
+        saveConfig();
+        saveSettingToDb(DB_SECRET_KEY, generated);
+        return generated;
+    }
+
+    private long resolveTokenInvalidBeforeMs() {
+        long local = authConfig.getTokenInvalidBeforeMs();
+        String dbVal = readSettingFromDb(DB_INVALID_BEFORE_KEY);
+        if (dbVal != null && !dbVal.isBlank()) {
+            try {
+                return Math.max(local, Long.parseLong(dbVal.trim()));
+            } catch (NumberFormatException ignored) {}
+        }
+        return local;
+    }
+
+    private String readSettingFromDb(String key) {
+        if (agentConfigRepo == null) return null;
+        try {
+            ApmAgentConfig cfg = agentConfigRepo.selectOne(new LambdaQueryWrapper<ApmAgentConfig>()
+                    .eq(ApmAgentConfig::getAppName, "*")
+                    .eq(ApmAgentConfig::getConfigKey, key));
+            return cfg != null ? cfg.getConfigValue() : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void saveSettingToDb(String key, String value) {
+        if (agentConfigRepo == null || value == null) return;
+        try {
+            ApmAgentConfig cfg = agentConfigRepo.selectOne(new LambdaQueryWrapper<ApmAgentConfig>()
+                    .eq(ApmAgentConfig::getAppName, "*")
+                    .eq(ApmAgentConfig::getConfigKey, key));
+            if (cfg == null) {
+                cfg = new ApmAgentConfig();
+                cfg.setAppName("*");
+                cfg.setConfigKey(key);
+                cfg.setConfigValue(value);
+                cfg.setDescription("LightPulse Auth 持久化配置");
+                cfg.setUpdatedAt(LocalDateTime.now());
+                agentConfigRepo.insert(cfg);
+            } else {
+                cfg.setConfigValue(value);
+                cfg.setUpdatedAt(LocalDateTime.now());
+                agentConfigRepo.updateById(cfg);
+            }
+        } catch (Exception e) {
+            log.debug("[Auth] 持久化安全配置到数据库跳过: {}", e.getMessage());
+        }
+    }
+
+    private static String hmacSha256Base64(String data, String secret) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] raw = mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+        } catch (Exception e) {
+            throw new RuntimeException("HMAC-SHA256 签名异常", e);
+        }
+    }
+
+    private static final class TokenClaims {
+        final String username;
+        final String role;
+        final long issuedAtMs;
+        final long expireAtMs;
+
+        TokenClaims(String username, String role, long issuedAtMs, long expireAtMs) {
+            this.username = username;
+            this.role = role;
+            this.issuedAtMs = issuedAtMs;
+            this.expireAtMs = expireAtMs;
+        }
     }
 
     /**

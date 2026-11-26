@@ -49,4 +49,14 @@ public class AuthConfig {
      * 若开启时仍未配置自定义 Token，则自动忽略此开关并输出告警，避免把所有 Agent 锁在门外。
      */
     private boolean strictAgentAuth = false;
+
+    /**
+     * 无状态签名 Token 密钥（首次启动自动生成并持久化，服务重启/发版不失效）
+     */
+    private String tokenSigningSecret = "";
+
+    /**
+     * 全局会话失效时间戳（修改密码时更新，早于该时间签发的 Token 自动作废）
+     */
+    private long tokenInvalidBeforeMs = 0L;
 }
